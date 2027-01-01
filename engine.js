@@ -1,8 +1,8 @@
 /* محرك الرادار: يشتغل بالمتصفح وبـ Node. كل الكشف على شموع مقفلة فقط. */
 (function (g) {
 'use strict';
-const SCHOOLS = { ict:'ICT', harm:'الهارمونيك', sk:'SK System', div:'الدايفرجنس', classic:'الكلاسيكي', wyckoff:'Wyckoff', vsa:'التحليل الحجمي VSA', crt:'CRT', rev:'شموع انعكاسية', cont:'شموع استمرارية' };
-const TFS = { '15m':'15 دقيقة', '1h':'ساعة', '4h':'4 ساعات', '1d':'يومي' };
+const SCHOOLS = { ict:'ICT', harm:'الهارمونيك', sk:'SK System', div:'الدايفرجنس', classic:'الكلاسيكي', wyckoff:'Wyckoff', vsa:'التحليل الحجمي VSA', crt:'CRT', elliott:'التحليل الموجي', whale:'تجميع الحيتان', rev:'شموع انعكاسية', cont:'شموع استمرارية' };
+const TFS = { '15m':'15 دقيقة', '1h':'ساعة', '4h':'4 ساعات', '1d':'يومي', '1w':'أسبوعي' };
 const API = 'https://data-api.binance.vision/api/v3';
 const fmt = v => !isFinite(v) ? '-' : v >= 1000 ? v.toFixed(1) : v >= 1 ? v.toFixed(3) : +v.toPrecision(4) + '';
 
@@ -423,6 +423,63 @@ function crt(c, ctx, add) {
   }
 }
 
+/* ---------- التحليل الموجي (إليوت، قراءة آلية مبسّطة) ---------- */
+function elliott(c, ctx, add) {
+  const n = c.length, A = ctx.atr, last = c[n-1], done = new Set();
+  const marks = (P, labels) => ({ lines: P.slice(1).map((p, i) => line(P[i].i, P[i].p, p.i, p.p)), points: P.map((p, i) => ({ i: p.i, p: p.p, label: labels[i] })) });
+  const emit = (id, name, dir, P, level, stop, note) => {
+    if (done.has(id)) return;
+    const end = P[P.length-1];
+    if (n - 1 - end.i > 40 || firstBreak(c, end.i + 1, stop, dir < 0) >= 0) return;
+    const brk = firstBreak(c, end.i + 1, level, dir > 0), st = stateOf(c, brk);
+    if (!st || (st === 'ready' && Math.abs(last.c - level) > 5 * A)) return;
+    done.add(id);
+    const draw = marks(P, ['0','1','2','3','4','5']); draw.lines.push(line(end.i, level, n-1, level, true));
+    add({ school:'elliott', id, name, dir, state: st, key: c[end.i].t, level, stop, tag: 'عدّ موجي محتمل', draw,
+      note: (st === 'ready' ? 'يتأكد بإقفال ' + (dir > 0 ? 'فوق ' : 'تحت ') + fmt(level) : 'تأكد') + '. ' + note });
+  };
+  for (const z of [ctx.z5, ctx.z3]) for (const back of [0, 1]) {
+    const Z = z.slice(0, z.length - back);
+    /* خمس موجات مكتملة أو أربع أو موجتين */
+    for (const count of [5, 4, 2]) {
+      const P = Z.slice(-(count + 1)); if (P.length < count + 1) continue;
+      const dir = P[0].t === 'L' ? 1 : -1, v = P.map(p => (p.p - P[0].p) * dir), w1 = v[1];
+      if (w1 < 3 * A) continue;
+      const r2 = (v[1] - v[2]) / w1; if (r2 < .382 || r2 > .886 || v[2] <= 0) continue;
+      if (count === 2) { emit('w3', 'بداية الموجة 3', dir, P, P[1].p, P[0].p, 'هدف تقديري ' + fmt(P[2].p + dir * w1 * 1.618)); continue; }
+      const w3 = v[3] - v[2]; if (v[3] <= v[1] || w3 < w1) continue;
+      const r4 = (v[3] - v[4]) / w3; if (r4 < .2 || r4 > .618 || v[4] <= v[1]) continue;
+      if (count === 4) { emit('w5', 'بداية الموجة 5', dir, P, P[3].p, P[1].p, 'هدف تقديري ' + fmt(P[4].p + dir * w1)); continue; }
+      const w5 = v[5] - v[4]; if (v[5] <= v[3] || (w3 < w1 && w3 < w5)) continue;
+      emit('abc', 'تصحيح ABC بعد 5 موجات', -dir, P, P[4].p, P[5].p, 'هدف تقديري ' + fmt(P[5].p - dir * v[5] * .5));
+    }
+  }
+}
+
+/* ---------- تجميع الحيتان: تقدير من تداولات المنصة، مو تتبع محافظ ---------- */
+function whale(c, ctx, add) {
+  const n = c.length, A = ctx.atr, W = 20;
+  if (n < 140 || !c[n-1].n) return;
+  const recent = c.slice(-W), base = c.slice(-W - 100, -W);
+  const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
+  const share = a => sum(a, x => x.tb) / (sum(a, x => x.v) || 1);          // حصة الشراء بأمر سوق
+  const size = a => sum(a, x => x.v) / (sum(a, x => x.n) || 1);             // متوسط حجم الصفقة
+  const buy = share(recent), shift = buy - share(base), big = size(recent) / (size(base) || 1);
+  const move = (c[n-1].c - c[n-W-1].c) / A;
+  const prior = c.slice(-W, -FRESH), hi = Math.max(...prior.map(x => x.h)), lo = Math.min(...prior.map(x => x.l));
+  for (const dir of [1, -1]) {
+    if (!((buy - .5) * dir > .02 && shift * dir > .03 && big > 1.25 && move * dir < 3)) continue;
+    const level = dir > 0 ? hi : lo, stop = dir > 0 ? lo : hi;
+    const brk = firstBreak(c, n - FRESH, level, dir > 0), st = stateOf(c, brk); if (!st) continue;
+    add({ school:'whale', id: dir > 0 ? 'acc' : 'dist', name: dir > 0 ? 'تجميع محتمل' : 'تصريف محتمل', dir, state: st, level, stop,
+      key: c[n-1].t - (c[n-1].t % ((c[n-1].t - c[n-2].t) * W)), // تنبيه واحد لكل 20 شمعة
+      score: Math.abs(shift) * 100 * big,
+      tag: (dir > 0 ? 'شراء' : 'بيع') + ' بأمر سوق ' + Math.round((dir > 0 ? buy : 1 - buy) * 100) + '% • حجم الصفقة ×' + big.toFixed(1),
+      note: st === 'ready' ? 'السعر لسا ما خرج. يتأكد بإقفال ' + (dir > 0 ? 'فوق ' : 'تحت ') + fmt(level) : 'خرج السعر من نطاق آخر 20 شمعة',
+      draw: { vol: true, zones: [{ i1: n - W, i2: n - 1, top: hi, bot: lo, label: dir > 0 ? 'تجميع' : 'تصريف' }] } });
+  }
+}
+
 /* ---------- الشموع ---------- */
 function candles(c, ctx, add) {
   const n = c.length, A = ctx.atr, a = c[n-3], b = c[n-2], d = c[n-1];
@@ -459,7 +516,7 @@ function analyze(c) {
   const vols = c.slice(-21, -1).map(x => x.v), avg = vols.reduce((a,b)=>a+b,0) / vols.length;
   const vx = avg ? c[c.length-1].v / avg : 0;
   const add = s => { if ((s.stop - s.level) * s.dir >= 0) s.stop = s.level - s.dir * ctx.atr; if (s.state === 'triggered' && vx >= 2) s.vol = +vx.toFixed(1); out.push(s); };
-  for (const f of [ict, harmonic, sk, divergence, classic, wyckoff, vsa, crt, candles]) f(c, ctx, add);
+  for (const f of [ict, harmonic, sk, divergence, classic, wyckoff, vsa, crt, elliott, whale, candles]) f(c, ctx, add);
   return out;
 }
 
@@ -484,7 +541,7 @@ async function topSymbols(limit) {
 }
 async function klines(symbol, tf) {
   const k = await getJSON(`${API}/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=300`), now = Date.now();
-  return k.filter(x => x[6] < now).map(x => ({ t:x[0], o:+x[1], h:+x[2], l:+x[3], c:+x[4], v:+x[5] }));
+  return k.filter(x => x[6] < now).map(x => ({ t:x[0], o:+x[1], h:+x[2], l:+x[3], c:+x[4], v:+x[5], n:+x[8], tb:+x[9] }));
 }
 async function scan(symbols, tfs, onProgress, source = klines) {
   const jobs = symbols.flatMap(s => tfs.map(tf => [s, tf])), results = []; let done = 0, failed = 0;
@@ -494,7 +551,7 @@ async function scan(symbols, tfs, onProgress, source = klines) {
       try {
         const c = await source(symbol, tf);
         /* عملة متوقفة عن التداول: آخر شمعة قديمة */
-        const span = { '15m':9e5, '1h':36e5, '4h':144e5, '1d':864e5 }[tf];
+        const span = { '15m':9e5, '1h':36e5, '4h':144e5, '1d':864e5, '1w':6048e5 }[tf];
         if (c.length && Date.now() - c[c.length-1].t < span * 3)
           for (const s of analyze(c)) results.push({ ...s, symbol, coin: symbol.replace(/USDT$/,''), tf, close: c[c.length-1].c, candles: c.slice(-200), offset: Math.max(0, c.length - 200) });
       } catch (e) { failed++; }
@@ -511,6 +568,9 @@ async function scan(symbols, tfs, onProgress, source = klines) {
 
 /* ---------- تلغرام ---------- */
 async function tg(token, method, params) {
+  /* للمجموعات ذات الأقسام: chat_id بصيغة -100xxxx/رقم القسم */
+  const to = /^(-?\d+)\/(\d+)$/.exec(String(params?.chat_id ?? '').trim());
+  if (to) params = { ...params, chat_id: to[1], message_thread_id: to[2] };
   const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method:'POST', body: new URLSearchParams(params || {}) });
   const j = await r.json().catch(() => ({}));
   if (!j.ok) throw new Error(j.description || 'HTTP ' + r.status);
@@ -519,7 +579,7 @@ async function tg(token, method, params) {
 const sigId = s => [s.symbol, s.tf, s.school, s.id, s.dir, s.state, s.key].join('|');
 /* cfg: {schools:[], tfs:[], coins:'all'|[...]} قائمة مدارس فاضية = الكل ما عدا الشموع */
 function matches(s, cfg) {
-  const sch = cfg.schools && cfg.schools.length ? cfg.schools : ['ict','harm','sk','div','classic','wyckoff','vsa','crt'];
+  const sch = cfg.schools && cfg.schools.length ? cfg.schools : ['ict','harm','sk','div','classic','wyckoff','vsa','crt','elliott','whale'];
   return sch.includes(s.school) && (!cfg.tfs || !cfg.tfs.length || cfg.tfs.includes(s.tf)) && (!Array.isArray(cfg.coins) || cfg.coins.includes(s.symbol));
 }
 const oneLine = s => `${s.dir>0?'🟢':'🔴'} ${s.coin} | ${TFS[s.tf]} | ${SCHOOLS[s.school]}: ${s.name}\n${s.note}${s.vol?' (فوليوم ×'+s.vol+')':''}\nالإقفال ${fmt(s.close)} • الإلغاء ${fmt(s.stop)}`;

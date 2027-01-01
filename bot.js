@@ -11,7 +11,7 @@ const save = () => writeFileSync(new URL('./state.json', import.meta.url), JSON.
 /* هل طلبت «ملخص» من البوت؟ */
 const updates = await R.tg(token, 'getUpdates', { offset: state.offset, timeout: 0 });
 let asked = false;
-for (const u of updates) { state.offset = u.update_id + 1; if (String(u.message?.chat.id) === String(chat) && /ملخص/.test(u.message.text || '')) asked = true; }
+for (const u of updates) { state.offset = u.update_id + 1; if (String(u.message?.chat.id) === chat.split('/')[0].trim() && /ملخص/.test(u.message.text || '')) asked = true; }
 
 const symbols = await R.topSymbols(cfg.limit || 60);
 if (Array.isArray(cfg.coins)) for (const c of cfg.coins) if (!symbols.includes(c)) symbols.push(c);
